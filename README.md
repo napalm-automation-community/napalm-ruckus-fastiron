@@ -1,4 +1,4 @@
-[![PyPI](https://img.shields.io/pypi/v/napalm-ruckus-fastiron.svg)](https://pypi.python.org/pypi/napalm-ruckus-fastiron)
+#[![PyPI](https://img.shields.io/pypi/v/napalm-ruckus-fastiron.svg)](https://pypi.python.org/pypi/napalm-ruckus-fastiron)
 [![PyPI](https://img.shields.io/pypi/dm/napalm-ruckus-fastiron.svg)](https://pypi.python.org/pypi/napalm-ruckus-fastiron)
 
 NAPALM (Network Automation and Programmability Abstraction Layer with Multivendor support) is a Python library that implements a set of functions to interact with different router vendor devices using a unified API.
@@ -50,7 +50,7 @@ Roapmapped
 
 Requirements
 =======
-- Netmiko v2.0.2
+- Netmiko v3.4.0
 - FastIron v8.0.30
 
 Netmiko methods
@@ -67,3 +67,5 @@ Netmiko methods
 Authors
 =======
  * Jesús Mendez ([mendezj@staticoverride.us](mailto:mendezj@staticoverride.us))
+ * Dominique Robert ([drobert@free.fr](mailto:drobert@free.fr))
+ * Yannis Ansermoz ([yannis.ansermoz@edificom.ch](maito:yannis.ansermoz@edificom.ch))

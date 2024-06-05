@@ -1,2 +1,2 @@
-napalm>=2.0.0
-netmiko>=2.0.2
+napalm~=4.1.0
+# netmiko~=4.3.0

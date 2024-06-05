@@ -19,6 +19,7 @@ from __future__ import unicode_literals
 # std libs
 # import sys
 from netmiko import ConnectHandler
+import paramiko
 import socket
 import sys
 # import re
@@ -32,10 +33,17 @@ from napalm.base.exceptions import ReplaceConfigException, \
 # import napalm.base.constants as c
 # from napalm.base import validate
 from napalm.base import NetworkDriver
-
+from napalm.base.helpers import (
+    canonical_interface_name,
+    transform_lldp_capab,
+    textfsm_extractor,
+)
 
 class FastIronDriver(NetworkDriver):
     """Napalm driver for FastIron."""
+
+    CMD_SHW_LOGG = "show logging host"
+    CMD_SHW_RUN_LOGG = "show run | i logging host"
 
     def __init__(self, hostname, username, password, timeout=60, **optional_args):
         """Constructor."""
@@ -55,6 +63,13 @@ class FastIronDriver(NetworkDriver):
         self.use_secret = optional_args.get('use_secret', False)
         self.image_type = None
 
+        # Cache command output
+        self.version = None
+        self.show_running_config = None
+        self.show_lag_deployed = None
+        self.show_int = None
+        self.interface_map = None
+
     def __del__(self):
         """
         This method is used to cleanup when the program is terminated suddenly.
@@ -73,6 +88,9 @@ class FastIronDriver(NetworkDriver):
             else:
                 secret = ''
 
+            paramiko.Transport._preferred_kex = ('diffie-hellman-group14-sha1', 'diffie-hellman-group1-sha1')
+            # secopts = paramiko.Transport.get_security_options()
+            # secopts.key_types += ['ssh-rsa']
             self.device = ConnectHandler(device_type='ruckus_fastiron',
                                          ip=self.hostname,      # saves device parameters
                                          port=self.port,
@@ -82,11 +100,13 @@ class FastIronDriver(NetworkDriver):
                                          secret=secret,
                                          verbose=True)
             self.device.session_preparation()
-            # image_type = self.device.send_command("show version")   # find the image type
-            # if image_type.find("SPS") != -1:
-            #     self.image_type = "Switch"
-            # else:
-            #     self.image_type = "Router"
+            version_output = self.device.send_command("show version")   # find the image type
+            if version_output.find("SPS") != -1:
+                self.image_type = "Switch"
+            else:
+                self.image_type = "Router"
+
+            self.version = FastIronDriver.__facts_os_version(version_output)
 
         except Exception:
             raise ConnectionException("Cannot connect to switch: %s:%s" % (self.hostname,
@@ -106,7 +126,7 @@ class FastIronDriver(NetworkDriver):
         consideration other parameters, e.g.: NETCONF session might not be usable, although the
         underlying SSH session is still open etc.
         """
-        null = chr(0)
+        null = "" # chr(0)
         try:                                # send null byte see if alive
             self.device.send_command(null)
             return {'is_alive': self.device.remote_conn.transport.is_active()}
@@ -225,7 +245,9 @@ class FastIronDriver(NetworkDriver):
 
     @staticmethod
     def __facts_model(string):
-        model = FastIronDriver.__retrieve_all_locations(string, "Stackable", 0)[0]
+        model = FastIronDriver.__retrieve_all_locations(string, "HW:", 0)[0]
+        if "Stackable" in model:
+            model = model.replace("Stackable", "").strip()
         return model                                # returns the model of the switch
 
     @staticmethod
@@ -292,22 +314,27 @@ class FastIronDriver(NetworkDriver):
     def __get_interface_speed(shw_int_speed):
         speed = list()                                          # creates list
         for val in shw_int_speed:                               # speed words contained and compared
-            if val == 'auto,' or val == '1Gbit,':               # appends speed hat
+            val = val.lower()
+            if val == 'auto,' or val == '1gbit,':               # appends speed hat
                 speed.append(1000)
-            elif val == '10Mbit,':
+            elif val == '10mbit,':
                 speed.append(10)
-            elif val == '100Mbit,':
+            elif val == '100mbit,':
                 speed.append(100)
-            elif val == '2.5Gbit,':
-                speed.append(2500)
-            elif val == '5Gbit,':
+            elif val == '2g,':
+                speed.append(2000)
+            elif val == '2.5gbit,':
                 speed.append(5000)
-            elif val == '10Gbit,':
+            elif val == '5gbit,':
+                speed.append(5000)
+            elif val == '10gbit,':
                 speed.append(10000)
-            elif val == '40Gbit,':
+            elif val == '40gbit,':
                 speed.append(40000)
-            elif val == '100Gbit,':
+            elif val == '100gbit,':
                 speed.append(100000)
+            elif val == 'optic-based,':
+                speed.append(10000)
             else:
                 raise FastIronDriver.PortSpeedException(val)
 
@@ -346,7 +373,7 @@ class FastIronDriver(NetworkDriver):
 
     @staticmethod
     def __is_greater(value, threshold):               # compares two values returns true if value
-        if float(value) >= float(threshold):        # is greater or equal to threshold
+        if float(value) >= float(threshold):          # is greater or equal to threshold
             return True
         return False
 
@@ -515,6 +542,7 @@ class FastIronDriver(NetworkDriver):
 
                 temp_list, is_found = FastIronDriver.__compare_blocks(cb_1, config_blocks_2,
                                                                       cmd, symbol)
+                print("---- ", temp_list)
 
                 if is_found == 0:
                     for value in cb_1:
@@ -756,6 +784,90 @@ class FastIronDriver(NetworkDriver):
             'interface_list':  FastIronDriver.__physical_interface_list(interfaces_up)
         }
 
+    def get_lags(self):
+        result = {}
+
+        if not self.show_lag_deployed:
+            self.show_lag_deployed = self.device.send_command('show lag deployed')
+        info = textfsm_extractor(
+            self, "show_lag_deployed", self.show_lag_deployed
+        )
+        for lag in info:
+            port = 'lag{}'.format(lag['id'])
+            result[port] = {
+                'is_up': True,
+                'is_enabled': True,
+                'description': lag['name'],
+                'last_flapped': -1,
+                'speed': 0,
+                'mac_address': '',
+                'children': self.interfaces_to_list(lag['ports'])
+            }
+
+        return result
+
+    def get_vlans(self):
+        if not self.show_running_config:
+            self.show_running_config = self.device.send_command('show running-config')
+        info = textfsm_extractor(
+            self, "show_running_config_vlan", self.show_running_config
+        )
+
+        result = {}
+        for vlan in info:
+            if (vlan['taggedports'] or vlan['untaggedports']):
+                result[vlan['vlan']] = {
+                    'name': vlan['name'],
+                    'interfaces': self.interface_list_conversion(
+                        vlan['ve'],
+                        vlan['taggedports'],
+                        vlan['untaggedports']
+                    )
+                }
+
+        return result
+
+    def interface_list_conversion(self, Ves, taggedports, untaggedports):
+
+        return {'Ves': Ves, 'tag': taggedports, 'untag': untaggedports}
+
+    def get_logging_hosts(self):
+        """
+        Returns a dictionary of dictionaries. The keys for the first dictionary will be the \
+        position. The inner dictionary will containing the following data for \
+        each host:
+         * host (@IP)
+         * udp port (string)
+        """
+        #CMD_SHW_LOGG = "show logging host"
+
+        my_dict = {}
+        pos = 0
+        logging_in_config = self.device.send_command(self.CMD_SHW_RUN_LOGG)
+        hosts = FastIronDriver.__creates_list_of_nlines(logging_in_config)
+        for host in hosts:
+            if "udp" in host:
+                udp_port = host.split()[4]
+            else:
+                udp_port = "514"
+
+            my_dict.update({pos: {"host": host.split()[2], "udp_port": udp_port}})
+            pos += 1
+
+        return my_dict
+
+    def set_logging_hosts(self, list_hosts=None, clean=False, enable=True):
+        """
+        """
+        print("---------------")
+        if list_hosts:
+            for host in list_hosts:
+                l_h = host.get("host")
+                l_p = host.get("udp_port", "514")
+                print(l_h, l_p)
+
+        return True
+
     def get_interfaces(self):
         """
         Returns a dictionary of dictionaries. The keys for the first dictionary will be the \
@@ -773,19 +885,22 @@ class FastIronDriver(NetworkDriver):
         flap_output = self.device.send_command('show interface | i Port')
         speed_output = self.device.send_command('show interface | i speed')
         nombre = self.device.send_command('show interface | i name')
+
         interfaces = FastIronDriver.__facts_interface_list(int_brief)
         int_up = FastIronDriver.__facts_interface_list(int_brief, pos=1, del_word="Link")
         mac_ad = FastIronDriver.__facts_interface_list(int_brief, pos=9, del_word="MAC")
+
         flapped = FastIronDriver.__port_time(flap_output)
         size = len(interfaces)
 
         is_en = FastIronDriver.__facts_interface_list(int_brief, pos=2, del_word="State")
+
         int_speed = FastIronDriver.__facts_interface_list(speed_output, pos=2)
         actual_spd = FastIronDriver.__get_interface_speed(int_speed)
-
         flapped = FastIronDriver.__get_interfaces_speed(flapped, size)
         actual_spd = FastIronDriver.__get_interfaces_speed(actual_spd, size)
         nombre = FastIronDriver.__get_interface_name(nombre, size)
+
 
         for val in range(0, len(interfaces)):   # TODO check size and converto to napalm format
             my_dict.update({interfaces[val]: {
@@ -812,9 +927,15 @@ class FastIronDriver(NetworkDriver):
         my_test = FastIronDriver.__matrix_format(my_input)
 
         for seq in range(0, len(my_test)):
+            try:
+                l_port = my_test[seq][3]
+                hostn = my_test[seq][len(my_test[seq])-1]
+            except:
+                hostn = ""
+            print("Port Hostname", l_port, hostn)
             my_dict.update({my_test[seq][0]: {
-                'hostname': my_test[seq][len(my_test[seq])-1],
-                'port': my_test[seq][3],
+                'hostname': hostn,
+                'port': l_port,
             }})
 
         return my_dict
@@ -917,7 +1038,7 @@ class FastIronDriver(NetworkDriver):
             print("please enter an interface")
             return None
 
-        output = self.device.send_command('show lldp neighbor detail port ' + interface)
+        output = self.device.send_command('show lldp neighbor detail ports ' + interface)
         output = output.replace(':', ' ')
         output = output.replace('"', '')
         output = (output.replace('+', ' '))
@@ -1054,6 +1175,13 @@ class FastIronDriver(NetworkDriver):
         The keys of the dictionary represent the IP Addresses of the peers.
         Inner dictionaries do not have yet any available keys.
 
+        si < V8.0.92 :
+        sh ntp ass
+        address         ref clock      st  when  poll reach  delay   offset  disp
+        +~172.20.99.250   172.20.99.248    5    35    64   377  1.446  -2.8859  4.003
+        *~172.26.58.72    172.20.99.248    5    42    64   377  1.668  -8.6629  2.557
+        * synced, # selected, + candidate, - outlayer, x falseticker, ~ configured
+
         Example::
 
             {
@@ -1070,11 +1198,16 @@ class FastIronDriver(NetworkDriver):
         nline = FastIronDriver.__creates_list_of_nlines(output)
         ntp_peers = dict()
         for val in range(len(nline)-1):
-            val = nline[val].replace("~", " ")
-            val = val.split()
-            ntp_peers.update({
-                val[1]: {}
-            })
+            if nline[val].strip() != "":
+                #val = nline[val].replace("~", " ")
+
+                val = nline[val].split()
+                print('--------')
+                print(val[1])
+                print('--------')
+                ntp_peers.update({
+                    val[1]: {}
+                    })
 
         return ntp_peers
 
@@ -1091,11 +1224,11 @@ class FastIronDriver(NetworkDriver):
         nline = FastIronDriver.__creates_list_of_nlines(output)
         ntp_servers = dict()
         for val in range(len(nline)-1):
-            val = nline[val].replace("~", " ")
-            val = val.split()
-            ntp_servers.update({
-                val[2]: {}
-            })
+            if nline[val].strip() != "":
+                val = nline[val].split()
+                ntp_servers.update({
+                    val[1]: {}
+                    })
 
         return ntp_servers
 
@@ -1126,27 +1259,33 @@ class FastIronDriver(NetworkDriver):
         for sentence in nline:
             isbool = False
             # sentence = sentence.split()
-            remote, refid, stra, when, hostpoll, \
-                reach, delay, offset, jitter = sentence.split()
+            SentSplit = sentence.split()
+            if len(SentSplit) == 9:
+                remote, refid, stra, when, hostpoll, \
+                    reach, delay, offset, jitter = SentSplit
+
+            elif len(SentSplit) == 11:
+                #print(SentSplit)
+                remote, adrip, domain, refid, stra, when, hostpoll, \
+                    reach, delay, offset, jitter = SentSplit
+
+            else:
+                # Pas de ligne
+                continue
 
             if "*" in sentence:
                 isbool = True
-
-            # sentence[0] = sentence[0].replace('*', '')
-            # sentence[0] = sentence[0].replace('+', '')
-            # sentence[0] = sentence[0].replace('~', '')
-
-            remote = remote.replace('*', '')
-            remote = remote.replace('+', '')
-            remote = remote.replace('~', '')
+                remote = remote.replace('*', '')
+                remote = remote.replace('+', '')
+                remote = remote.replace('~', '')
 
             my_list.append({
-                'remote': remote,
+                'remote': adrip,
                 'referenceid': refid,
                 'synchronized': isbool,
                 'stratum': int(stra),
                 'type': u'-',
-                'when': int(when),
+                'when': '-' if when == '-' else int(when),
                 'hostpoll': int(hostpoll),
                 'reachability': float(reach),
                 'delay': float(delay),
