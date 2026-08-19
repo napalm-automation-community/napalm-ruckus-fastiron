@@ -13,12 +13,21 @@
 # the License.
 
 """napalm-ruckus-fastiron package."""
-import pkg_resources
 from napalm_ruckus_fastiron.FastIron import FastIronDriver
 
 try:
-    __version__ = pkg_resources.get_distribution('napalm-ruckus-fastiron').version
-except pkg_resources.DistributionNotFound:
-    __version__ = "Not installed"
+    from importlib.metadata import version, PackageNotFoundError
+
+    try:
+        __version__ = version('napalm-ruckus-fastiron')
+    except PackageNotFoundError:
+        __version__ = "Not installed"
+except ImportError:
+    import pkg_resources
+
+    try:
+        __version__ = pkg_resources.get_distribution('napalm-ruckus-fastiron').version
+    except pkg_resources.DistributionNotFound:
+        __version__ = "Not installed"
 
 __all__ = ["FastIronDriver"]
